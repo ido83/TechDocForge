@@ -1,5 +1,10 @@
 name: Build desktop artifact
 description: Package TechDocForge on the native GitHub runner.
+inputs:
+  version:
+    description: Planned patch version. Leave blank to use the version in the checkout.
+    required: false
+    default: ''
 outputs:
   archive:
     description: Path to the versioned desktop archive.
@@ -13,6 +18,10 @@ runs:
     - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
       with:
         python-version: '3.13'
+    - uses: ./.github/actions/release-version
+      if: inputs.version != ''
+      with:
+        version: ${{ inputs.version }}
     - name: Validate version and install dependencies
       shell: bash
       run: |
@@ -25,7 +34,7 @@ runs:
           echo "Release tag must match VERSION (v$version)." >&2
           exit 1
         fi
-        python -m pip install -r requirements-dev.txt 'pip-audit==2.10.1'
+        python -m pip install -r requirements-dev.txt
         if [[ -f requirements.lock ]]; then
           python -m pip install --require-hashes -r requirements.lock
         fi

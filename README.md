@@ -71,19 +71,13 @@ Linux runtime notes: you need a Secret Service keychain (GNOME Keyring or KWalle
 
 ## CI and releases
 
-The [CI workflow](.github/workflows/ci.yml) runs on pushes to `master` and pull requests targeting `master`. It runs Ruff, actionlint, pip-audit, Bandit, Gitleaks, and headless Qt tests. Windows and Ubuntu runners build the x64 archives, which are available from the workflow run after the build jobs succeed.
+The [CI workflow](.github/workflows/ci.yml) runs Ruff, actionlint, pip-audit, Bandit, and Gitleaks on PRs targeting `master`. Configure branch protection to require these gates and approval before merge.
 
-GitHub recognizes `[skip ci]` in commit messages. Use it for commits that should avoid retriggering automation. A skipped PR can leave required checks pending.
+Merging an approved PR creates a push to `master`, which runs the headless Python and Qt unit tests. After they pass, CI calculates the next patch version from `VERSION` and uses it for the Linux and Windows x64 builds. Each platform uploads its archive and matching `.sha256` file.
 
-To publish a release, commit the new version and the release workflow to `master`. From the release commit, create and push a new annotated tag matching `VERSION` with a `v` prefix. Use a new patch version for fixes after a tag has been published.
+After both builds and tests pass, CI pushes the version commit and annotated tag together, verifies both checksums, and publishes the files to GitHub Releases in the same run. The generated commit includes `[skip ci]` to avoid a loop.
 
-```bash
-version="$(git show HEAD:VERSION | tr -d '\r\n')"
-git tag -a "v$version" -m "TechDocForge $version"
-git push origin "refs/tags/v$version"
-```
-
-The [release workflow](.github/workflows/release.yml) waits for the CI checks and both platform builds. It verifies and publishes the Windows ZIP, Linux tarball, and both checksum files.
+The version-push job uses `GITHUB_TOKEN` by default. If branch protection requires PRs, configure the `RELEASE_PUSH_TOKEN` Actions secret with a repository-scoped credential that has Contents write permission and is authorized by the `master` rules to push the version commit. The PR jobs use read-only permissions and have no release credential.
 
 ## Mermaid diagrams
 

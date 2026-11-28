@@ -1,14 +1,20 @@
 name: Publish GitHub release
 description: Verify and publish both desktop archives with their checksums.
+inputs:
+  tag:
+    description: Existing release tag matching VERSION.
+    required: true
 runs:
   using: composite
   steps:
     - name: Verify tag and publish release assets
       shell: bash
       working-directory: dist/release-assets
+      env:
+        RELEASE_TAG: ${{ inputs.tag }}
       run: |
         version="$(tr -d '\r\n' < "$GITHUB_WORKSPACE/VERSION")"
-        if [[ "$GITHUB_REF_TYPE" != tag || ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ || "$GITHUB_REF_NAME" != "v$version" ]]; then
+        if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ || "$RELEASE_TAG" != "v$version" ]]; then
           echo 'Release tag must match VERSION.' >&2
           exit 1
         fi
@@ -24,5 +30,5 @@ runs:
             exit 1
           fi
         done
-        gh release create "$GITHUB_REF_NAME" "$windows" "$windows.sha256" "$linux" "$linux.sha256" \
+        gh release create "$RELEASE_TAG" "$windows" "$windows.sha256" "$linux" "$linux.sha256" \
           --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes --title "TechDocForge $version"
