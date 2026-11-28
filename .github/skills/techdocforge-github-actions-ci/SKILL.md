@@ -21,12 +21,12 @@ description: "Use when creating, reviewing, or fixing TechDocForge GitHub Action
 | Secret scanning | Use Gitleaks with full redaction. On PRs, scan commits introduced by the PR, including changes later removed by another commit. Fetch enough history to resolve and scan the intended range. Reserve full-history scans for a deliberate baseline or scheduled job. Exclude Git metadata from generic filesystem scans and artifacts. Keep only redacted findings in logs or reports. |
 | Lint | Use the repository's configured Python linter, or Ruff if introducing one. Check Python files and lint workflow YAML with actionlint. Run checks in read-only mode and keep unrelated formatting changes out of the PR. |
 
-Run `python -m pytest` alongside the four checks when CI covers Python changes. Use `QT_QPA_PLATFORM=offscreen` for headless Qt tests and provision the runner's required Qt libraries.
+Use `QT_QPA_PLATFORM=offscreen` for headless Qt tests and provision the runner's required Qt libraries.
 
 ## PR gates and automatic releases
 
-- Run lint, SCA, SAST, redacted secret scanning, and tests for PRs targeting `master`. Use the PR merge result so the checks cover integration with the base. GitHub blocks conflicted merges. Use branch protection to require these checks before merge.
-- On a push to `master`, rerun lint and all security gates before planning the next patch from the committed `VERSION`. Apply the same version to both native builds. Audit the installed dependencies and run tests on each before uploading its archive and matching SHA-256 sidecar.
+- Run lint, SCA, SAST, and redacted secret scanning for PRs targeting `master`. Use the PR merge result so the checks cover integration with the base. Use branch protection to require these checks and approval before merge.
+- On a push to `master`, run the unit tests first. After they pass, plan the next patch from the committed `VERSION` and apply the same version to both native builds. Upload each archive with its matching SHA-256 sidecar.
 - Once both builds and tests pass, commit only the version files and push that commit and its matching annotated tag atomically. Use the job-scoped `GITHUB_TOKEN` where branch rules allow it, or a repository-scoped release credential approved by the maintainer. Include `[skip ci]` in the release commit message and use a normal push. Abort on a stale source commit or a conflicting tag. Keep branch protections in place.
 - Publish from the same workflow run after the version and tag push succeeds. Verify both archive checksums and attach both archive/checksum pairs to the GitHub Release. Restrict write permissions to the commit and publication jobs.
 

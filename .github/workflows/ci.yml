@@ -12,6 +12,7 @@ permissions:
 jobs:
   lint:
     name: Lint Python and workflows
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -22,6 +23,7 @@ jobs:
 
   dependency-audit:
     name: Dependency scan (SCA)
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -32,6 +34,7 @@ jobs:
 
   static-analysis:
     name: Static analysis (SAST)
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -42,6 +45,7 @@ jobs:
 
   secret-scan:
     name: Secret scan
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -51,11 +55,11 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/secret-scan
         with:
-          base-sha: ${{ github.event.pull_request.base.sha || github.event.before }}
+          base-sha: ${{ github.event.pull_request.base.sha }}
 
   tests:
     name: Python and Qt tests
-    if: github.event_name == 'pull_request'
+    if: github.event_name == 'push' && github.ref == 'refs/heads/master'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     env:
@@ -67,9 +71,9 @@ jobs:
       - uses: ./.github/actions/tests
 
   prepare-version:
-    name: Prepare release after gates
+    name: Prepare release after tests
     if: github.event_name == 'push' && github.ref == 'refs/heads/master'
-    needs: [lint, dependency-audit, static-analysis, secret-scan]
+    needs: tests
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:

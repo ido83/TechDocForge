@@ -71,9 +71,9 @@ Linux runtime notes: you need a Secret Service keychain (GNOME Keyring or KWalle
 
 ## CI and releases
 
-The [CI workflow](.github/workflows/ci.yml) runs Ruff, actionlint, pip-audit, Bandit, Gitleaks, and headless Qt tests on PRs targeting `master`. Configure branch protection to require these gates before merge. Resolve merge conflicts before merging.
+The [CI workflow](.github/workflows/ci.yml) runs Ruff, actionlint, pip-audit, Bandit, and Gitleaks on PRs targeting `master`. Configure branch protection to require these gates and approval before merge.
 
-A push to `master`, including a PR merge, reruns the lint and security gates. After they pass, CI calculates the next patch version from `VERSION` and uses it for both x64 builds. Each platform runs the tests and uploads its archive and matching `.sha256` file.
+Merging an approved PR creates a push to `master`, which runs the headless Python and Qt unit tests. After they pass, CI calculates the next patch version from `VERSION` and uses it for the Linux and Windows x64 builds. Each platform uploads its archive and matching `.sha256` file.
 
 After both builds and tests pass, CI pushes the version commit and annotated tag together, verifies both checksums, and publishes the files to GitHub Releases in the same run. The generated commit includes `[skip ci]` to avoid a loop.
 

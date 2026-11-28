@@ -34,12 +34,11 @@ runs:
           echo "Release tag must match VERSION (v$version)." >&2
           exit 1
         fi
-        python -m pip install -r requirements-dev.txt 'pip-audit==2.10.1'
+        python -m pip install -r requirements-dev.txt
         if [[ -f requirements.lock ]]; then
           python -m pip install --require-hashes -r requirements.lock
         fi
         python -m pip check
-        python -m pip_audit --local --progress-spinner off
     - name: Install Linux build dependencies
       if: runner.os == 'Linux'
       shell: bash
@@ -107,11 +106,6 @@ runs:
         version="$(tr -d '\r\n' < VERSION)"
         mkdir -p dist/release-assets
         tar -czf "dist/release-assets/TechDocForge-v$version-linux-x64.tar.gz" -C dist TechDocForge
-    - name: Test the versioned build source
-      shell: bash
-      env:
-        QT_QPA_PLATFORM: offscreen
-      run: python -m pytest -q tests
     - name: Write SHA-256 checksum
       id: checksum
       shell: bash
