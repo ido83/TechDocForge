@@ -42,7 +42,10 @@ def get_api_key(base_url: str) -> str | None:
     env = os.environ.get(ENV_VAR)
     if env:
         return env.strip()
-    acct = _account(base_url)
+    return _get_secret(_account(base_url))
+
+
+def _get_secret(acct: str) -> str | None:
     if acct in _session_keys:
         return _session_keys[acct]
     if not keyring_available():
@@ -56,7 +59,10 @@ def get_api_key(base_url: str) -> str | None:
 
 def set_api_key(base_url: str, key: str) -> bool:
     """Store key. Returns True if persisted to the OS keychain, False if session-only."""
-    acct = _account(base_url)
+    return _set_secret(_account(base_url), key)
+
+
+def _set_secret(acct: str, key: str) -> bool:
     if keyring_available():
         try:
             keyring.set_password(APP_NAME, acct, key)
@@ -69,7 +75,10 @@ def set_api_key(base_url: str, key: str) -> bool:
 
 
 def delete_api_key(base_url: str) -> None:
-    acct = _account(base_url)
+    _delete_secret(_account(base_url))
+
+
+def _delete_secret(acct: str) -> bool:
     _session_keys.pop(acct, None)
     if keyring_available():
         try:
@@ -78,3 +87,17 @@ def delete_api_key(base_url: str) -> None:
             pass
         except keyring.errors.KeyringError as e:
             log.warning("Keychain delete failed: %s", type(e).__name__)
+            return False
+    return True
+
+
+def get_confluence_token(endpoint: str, email: str) -> str | None:
+    return _get_secret(f"confluence-token:{endpoint}:{email}")
+
+
+def set_confluence_token(endpoint: str, email: str, token: str) -> bool:
+    return _set_secret(f"confluence-token:{endpoint}:{email}", token)
+
+
+def delete_confluence_token(endpoint: str, email: str) -> bool:
+    return _delete_secret(f"confluence-token:{endpoint}:{email}")

@@ -19,12 +19,16 @@ from PySide6.QtWidgets import (
 
 from . import APP_NAME, __version__
 from .config import DEFAULT_GATEWAY_URL, DEFAULT_GUIDELINES, DEFAULT_OLLAMA_URL, Settings, is_loopback_host, log_dir, validate_base_url
+from .confluence import ConfluenceError, fetch_context, search_terms, validate_connection
 from .docio import SUPPORTED_INPUT, DocumentError, markdown_to_docx, read_document
 from .fsutil import atomic_write_bytes, atomic_write_text
 from .llm import LLMConfig, LLMError, build_ssl, list_models, stream_chat
 from .mermaid import materialize_mermaid_images, split_mermaid_diagrams
 from .prompting import build_messages, clean_output
-from .secrets_store import delete_api_key, get_api_key, keyring_available, set_api_key
+from .secrets_store import (
+    delete_api_key, delete_confluence_token, get_api_key, get_confluence_token, keyring_available,
+    set_api_key, set_confluence_token,
+)
 
 log = logging.getLogger(__name__)
 DOC_FILTER = "Documents (" + " ".join(f"*{e}" for e in SUPPORTED_INPUT) + ")"
@@ -157,7 +161,7 @@ class BackgroundTask:
         def run():
             try:
                 target()
-            except (LLMError, DocumentError) as e:
+            except (LLMError, DocumentError, ConfluenceError) as e:
                 self.signals.failed.emit(str(e))
             except Exception:  # noqa: BLE001
                 log.exception("Unexpected error in background task")
@@ -253,6 +257,67 @@ class SettingsDialog(QDialog):
         self.accept()
 
 
+class ConfluenceSettingsDialog(QDialog):
+    def __init__(self, settings: Settings, parent=None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Confluence settings")
+        self.settings = settings
+        self.endpoint = QLineEdit(settings.confluence_endpoint)
+        self.endpoint.setPlaceholderText("https://your-site.atlassian.net")
+        self.email = QLineEdit(settings.confluence_email)
+        self.space = QLineEdit(settings.confluence_space)
+        self.token = QLineEdit()
+        self.token.setEchoMode(QLineEdit.Password)
+        self.token.setPlaceholderText("Leave blank to keep the saved token")
+        self.token.setMaxLength(4096)
+
+        form = QFormLayout(self)
+        hint = QLabel("For a scoped Cloud token, use https://api.atlassian.com/ex/confluence/<cloudId>.")
+        hint.setTextFormat(Qt.PlainText)
+        hint.setWordWrap(True)
+        form.addRow(hint)
+        form.addRow("Confluence URL:", self.endpoint)
+        form.addRow("Atlassian email:", self.email)
+        form.addRow("Space key:", self.space)
+        form.addRow("API token:", self.token)
+        self.forget = QPushButton("Forget saved Confluence token")
+        self.forget.setEnabled(bool(settings.confluence_endpoint and settings.confluence_email))
+        self.forget.clicked.connect(self._forget_token)
+        form.addRow(self.forget)
+        buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
+        buttons.accepted.connect(self._save)
+        buttons.rejected.connect(self.reject)
+        form.addRow(buttons)
+
+    def _forget_token(self) -> None:
+        settings = self.settings
+        if delete_confluence_token(settings.confluence_endpoint, settings.confluence_email):
+            self.token.clear()
+            self.forget.setEnabled(False)
+            QMessageBox.information(self, "Confluence", "Saved Confluence token removed.")
+        else:
+            QMessageBox.warning(self, "Confluence", "Could not remove the saved token from the OS keychain.")
+
+    def _save(self) -> None:
+        try:
+            endpoint, email, space = validate_connection(self.endpoint.text(), self.email.text(), self.space.text())
+            token = self.token.text().strip()
+            if token and not re.fullmatch(r"[!-~]+", token):
+                raise ValueError("Enter a valid Confluence API token.")
+            if not token and not get_confluence_token(endpoint, email):
+                raise ValueError("Enter a Confluence API token for this endpoint and account.")
+        except ValueError as e:
+            QMessageBox.warning(self, "Confluence", str(e))
+            return
+        self.settings.confluence_endpoint = endpoint
+        self.settings.confluence_email = email
+        self.settings.confluence_space = space
+        if token and not set_confluence_token(endpoint, email, token):
+            QMessageBox.information(self, "Confluence", "OS keychain unavailable. Token kept for this session only.")
+        self.token.clear()
+        self.accept()
+
+
 class MainWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
@@ -343,6 +408,24 @@ class MainWindow(QMainWindow):
         self.source = QLineEdit(); self.template = QLineEdit()
         df.addRow("Source doc:", self._file_row(self.source, "Select source document"))
         df.addRow("Template:", self._file_row(self.template, "Select template"))
+        self.use_confluence = QCheckBox("Include Confluence context")
+        configure_confluence = QPushButton("Confluence settings")
+        configure_confluence.clicked.connect(self._open_confluence_settings)
+        confluence_row = QHBoxLayout()
+        confluence_row.addWidget(self.use_confluence)
+        confluence_row.addWidget(configure_confluence)
+        df.addRow(confluence_row)
+        self.confluence_topic = QLineEdit()
+        self.confluence_topic.setMaxLength(200)
+        self.confluence_topic.setPlaceholderText("Keywords sent to Confluence")
+        df.addRow("Confluence topic:", self.confluence_topic)
+        confluence_hint = QLabel("Matching page excerpts are sent to the selected model.")
+        confluence_hint.setWordWrap(True)
+        df.addRow(confluence_hint)
+        df.setRowVisible(self.confluence_topic, False)
+        df.setRowVisible(confluence_hint, False)
+        self.use_confluence.toggled.connect(lambda checked: df.setRowVisible(self.confluence_topic, checked))
+        self.use_confluence.toggled.connect(lambda checked: df.setRowVisible(confluence_hint, checked))
         hint = QLabel("A .docx template supplies Word styles. Header, footer and logo settings are applied to every .docx section.")
         hint.setWordWrap(True); hint.setStyleSheet("color: gray;")
         df.addRow(hint)
@@ -504,6 +587,10 @@ class MainWindow(QMainWindow):
         if SettingsDialog(self.s, self).exec():
             self._store_from_ui()
 
+    def _open_confluence_settings(self) -> None:
+        if ConfluenceSettingsDialog(self.s, self).exec():
+            self._store_from_ui()
+
     def _open_logs(self) -> None:
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(log_dir())))
 
@@ -572,7 +659,28 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, APP_NAME, "The documents may exceed the Ollama context window "
                                 "(num_ctx). Consider increasing it in Settings to avoid truncation.")
 
-        messages = build_messages(src, tpl, self.guidelines.toPlainText())
+        guidelines = self.guidelines.toPlainText()
+        confluence_request = None
+        if self.use_confluence.isChecked():
+            try:
+                endpoint, email, space = validate_connection(
+                    self.s.confluence_endpoint, self.s.confluence_email, self.s.confluence_space
+                )
+                topic = self.confluence_topic.text()
+                search_terms(topic)
+                token = get_confluence_token(endpoint, email)
+                if not token:
+                    raise ValueError("Save a Confluence API token in Confluence settings.")
+                budget = self.s.max_input_chars - total
+                if cfg.provider == "ollama":
+                    budget = min(budget, int(cfg.num_ctx * 0.7 * 3.5) - total)
+                if budget <= 0:
+                    raise ValueError("There is no room for Confluence context. Shorten the inputs or raise the input limit.")
+                verify = build_ssl(True, self.s.use_os_trust_store, self.s.ca_bundle)
+                confluence_request = (endpoint, email, space, token, topic, budget)
+            except (ValueError, OSError) as e:
+                self._error(str(e)); return
+
         task = BackgroundTask()
         self._stream = task
         task.signals.chunk.connect(self._on_chunk)
@@ -581,6 +689,16 @@ class MainWindow(QMainWindow):
         limit = self.s.max_output_chars
 
         def work():
+            context = ""
+            if confluence_request is not None:
+                try:
+                    context = fetch_context(*confluence_request, task.cancel_event, verify=verify)
+                except ValueError as e:
+                    raise ConfluenceError(str(e)) from None
+                if task.cancel_event.is_set():
+                    task.signals.completed.emit()
+                    return
+            messages = build_messages(src, tpl, guidelines, confluence=context)
             produced = 0
             for piece in stream_chat(cfg, messages, task.cancel_event):
                 produced += len(piece)

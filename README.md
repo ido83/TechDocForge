@@ -58,6 +58,14 @@ python run.py
 
 Gaps in the source are never invented. They show up as `> TODO: …` lines, which become highlighted quote blocks in Word.
 
+## Optional Confluence Cloud context
+
+1. Open **Confluence settings** in the **Documents** panel. Enter the Atlassian account email, API token, and the space key.
+2. For a scoped API token, use the URL `https://api.atlassian.com/ex/confluence/<cloudId>` and the read-only `read:content-details:confluence` scope. Use an account with view access to the intended pages. For an unscoped token, enter your HTTPS `*.atlassian.net` site URL. See [Atlassian's scoped token guidance](https://support.atlassian.com/confluence/kb/scoped-api-tokens-in-confluence-cloud) and the [CQL search permissions](https://developer.atlassian.com/cloud/confluence/rest/v1/api-group-content/#api-wiki-rest-api-content-search-get).
+3. Check **Include Confluence context**, enter topic keywords, and click **Generate**. The app sends those keywords to Confluence and passes excerpts from up to five matching pages in the configured space to the selected model. The source document and template stay in the normal generation flow. If no pages match, generation continues with your local inputs.
+
+Confluence is off when the app starts. It makes read-only requests over verified HTTPS and stores its token in the OS keychain, or in memory for the session if the keychain is unavailable. Choose a model endpoint approved to handle the retrieved content.
+
 ## Build standalone executables
 
 | OS | Command | Output |

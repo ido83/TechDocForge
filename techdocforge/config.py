@@ -68,6 +68,9 @@ class Settings:
     logo_path: str = ""
     last_source_dir: str = ""
     last_template: str = ""
+    confluence_endpoint: str = ""
+    confluence_email: str = ""
+    confluence_space: str = ""
 
     @staticmethod
     def path() -> Path:
