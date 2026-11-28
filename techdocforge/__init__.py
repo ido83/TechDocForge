@@ -14,7 +14,7 @@ def _read_version() -> str:
             return version
     except OSError:
         pass
-    return "1.1.4"
+    return "1.1.5"
 
 
 __version__ = _read_version()
