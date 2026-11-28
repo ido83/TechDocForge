@@ -1,5 +1,10 @@
 name: Build desktop artifact
 description: Package TechDocForge on the native GitHub runner.
+inputs:
+  version:
+    description: Planned patch version. Leave blank to use the version in the checkout.
+    required: false
+    default: ''
 outputs:
   archive:
     description: Path to the versioned desktop archive.
@@ -13,6 +18,10 @@ runs:
     - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
       with:
         python-version: '3.13'
+    - uses: ./.github/actions/release-version
+      if: inputs.version != ''
+      with:
+        version: ${{ inputs.version }}
     - name: Validate version and install dependencies
       shell: bash
       run: |
@@ -30,6 +39,7 @@ runs:
           python -m pip install --require-hashes -r requirements.lock
         fi
         python -m pip check
+        python -m pip_audit --local --progress-spinner off
     - name: Install Linux build dependencies
       if: runner.os == 'Linux'
       shell: bash
@@ -97,6 +107,11 @@ runs:
         version="$(tr -d '\r\n' < VERSION)"
         mkdir -p dist/release-assets
         tar -czf "dist/release-assets/TechDocForge-v$version-linux-x64.tar.gz" -C dist TechDocForge
+    - name: Test the versioned build source
+      shell: bash
+      env:
+        QT_QPA_PLATFORM: offscreen
+      run: python -m pytest -q tests
     - name: Write SHA-256 checksum
       id: checksum
       shell: bash

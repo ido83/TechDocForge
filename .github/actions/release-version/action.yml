@@ -1,0 +1,69 @@
+name: Prepare release version
+description: Calculate the next patch version or apply it to the checkout.
+inputs:
+  version:
+    description: Next patch version to apply. Leave blank to calculate it.
+    required: false
+    default: ''
+outputs:
+  version:
+    description: Next patch version.
+    value: ${{ steps.version.outputs.version }}
+runs:
+  using: composite
+  steps:
+    - name: Calculate or apply the next patch
+      id: version
+      shell: bash
+      env:
+        TARGET_VERSION: ${{ inputs.version }}
+      run: |
+        python - <<'PY'
+        import os
+        import re
+        import subprocess
+        from pathlib import Path
+
+        version_file = Path("VERSION")
+        current = version_file.read_text(encoding="utf-8").strip()
+        if not re.fullmatch(r"(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)", current):
+            raise SystemExit("VERSION must contain a stable major.minor.patch version.")
+        major, minor, patch = map(int, current.split("."))
+        version = f"{major}.{minor}.{patch + 1}"
+        target = os.environ["TARGET_VERSION"]
+
+        if target:
+            if target != version:
+                raise SystemExit(f"Expected next patch version {version}, got {target}.")
+            # All runners use the source commit's date so they produce the same tree.
+            date = subprocess.check_output(["git", "show", "-s", "--format=%cs", "HEAD"], text=True).strip()
+            replacements = {
+                "VERSIONS.md": [
+                    (f"- TechDocForge: {current}", f"- TechDocForge: {version}"),
+                    (f"- Mermaid diagram support: {current}", f"- Mermaid diagram support: {version}"),
+                ],
+                "techdocforge/__init__.py": [(f'    return "{current}"', f'    return "{version}"')],
+                "tests/test_core.py": [(f'    assert __version__ == "{current}"',
+                                        f'    assert __version__ == "{version}"')],
+            }
+            updated = {}
+            for filename, changes in replacements.items():
+                path = Path(filename)
+                content = path.read_text(encoding="utf-8")
+                for old, new in changes:
+                    content, count = re.subn(rf"(?m)^{re.escape(old)}$", new, content)
+                    if count != 1:
+                        raise SystemExit(f"Version mismatch in {filename}.")
+                if filename == "VERSIONS.md":
+                    content, count = re.subn(r"(?m)^Version updated: \d{4}-\d{2}-\d{2}$",
+                                             f"Version updated: {date}", content)
+                    if count != 1:
+                        raise SystemExit("Missing version update date in VERSIONS.md.")
+                updated[path] = content
+            updated[version_file] = f"{version}\n"
+            for path, content in updated.items():
+                path.write_text(content, encoding="utf-8", newline="\n")
+
+        with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+            output.write(f"version={version}\n")
+        PY

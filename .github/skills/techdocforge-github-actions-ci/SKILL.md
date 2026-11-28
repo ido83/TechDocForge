@@ -23,6 +23,13 @@ description: "Use when creating, reviewing, or fixing TechDocForge GitHub Action
 
 Run `python -m pytest` alongside the four checks when CI covers Python changes. Use `QT_QPA_PLATFORM=offscreen` for headless Qt tests and provision the runner's required Qt libraries.
 
+## PR gates and automatic releases
+
+- Run lint, SCA, SAST, redacted secret scanning, and tests for PRs targeting `master`. Use the PR merge result so the checks cover integration with the base. GitHub blocks conflicted merges. Use branch protection to require these checks before merge.
+- On a push to `master`, rerun lint and all security gates before planning the next patch from the committed `VERSION`. Apply the same version to both native builds. Audit the installed dependencies and run tests on each before uploading its archive and matching SHA-256 sidecar.
+- Once both builds and tests pass, commit only the version files and push that commit and its matching annotated tag atomically. Use the job-scoped `GITHUB_TOKEN` where branch rules allow it, or a repository-scoped release credential approved by the maintainer. Include `[skip ci]` in the release commit message and use a normal push. Abort on a stale source commit or a conflicting tag. Keep branch protections in place.
+- Publish from the same workflow run after the version and tag push succeeds. Verify both archive checksums and attach both archive/checksum pairs to the GitHub Release. Restrict write permissions to the commit and publication jobs.
+
 ## Verification and reporting
 
 - Run each check with the intended scope and preserve its exit status. Distinguish findings from scanner or network failures. Keep any approved exceptions narrow, with a reason and a review or expiry date where appropriate.

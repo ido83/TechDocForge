@@ -1,0 +1,47 @@
+name: Push release version and tag
+description: Push the tested version commit and annotated tag together.
+outputs:
+  commit:
+    description: Commit pointed to by the release tag.
+    value: ${{ steps.push.outputs.commit }}
+runs:
+  using: composite
+  steps:
+    - name: Commit and push the release version
+      id: push
+      shell: bash
+      run: |
+        if [[ "$GITHUB_EVENT_NAME" != push || "$GITHUB_REF" != refs/heads/master ]]; then
+          echo "The version commit is allowed only on a master push." >&2
+          exit 1
+        fi
+        version="$(tr -d '\r\n' < VERSION)"
+        tag="v$version"
+        git add -- VERSION VERSIONS.md techdocforge/__init__.py tests/test_core.py
+        tree="$(git write-tree)"
+        source="$(git rev-parse HEAD)"
+        existing="$(git ls-remote origin "refs/tags/$tag")"
+        if [[ -n "$existing" ]]; then
+          # Recover a successful atomic push if the job stopped before reporting it.
+          git fetch --no-tags origin "refs/tags/$tag"
+          commit="$(git rev-parse 'FETCH_HEAD^{commit}')"
+          if [[ "$(git rev-parse "$commit^")" != "$source" || "$(git rev-parse "$commit^{tree}")" != "$tree" ]]; then
+            echo "Tag $tag already points to a different release." >&2
+            exit 1
+          fi
+        else
+          read -r remote_sha _ <<< "$(git ls-remote --exit-code origin refs/heads/master)"
+          if [[ "$remote_sha" != "$source" ]]; then
+            echo "master moved during CI. The newer push will run its own release." >&2
+            exit 1
+          fi
+          git -c user.name='github-actions[bot]' \
+            -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+            commit -m "Release TechDocForge $version [skip ci]"
+          commit="$(git rev-parse HEAD)"
+          git -c user.name='github-actions[bot]' \
+            -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+            tag -a "$tag" -m "TechDocForge $version"
+          git push --atomic origin HEAD:refs/heads/master "refs/tags/$tag"
+        fi
+        printf 'commit=%s\n' "$commit" >> "$GITHUB_OUTPUT"
