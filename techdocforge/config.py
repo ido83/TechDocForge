@@ -54,6 +54,7 @@ class Settings:
     model: str = ""
     temperature: float = 0.2
     timeout_s: int = 600
+    connection_check_minutes: int = 1
     max_input_chars: int = 200_000
     max_output_chars: int = 500_000
     ollama_num_ctx: int = 16384
@@ -107,6 +108,8 @@ class Settings:
                 setattr(s, f.name, v)
         if s.provider not in ("ollama", "openai_compat"):
             s.provider = "ollama"
+        if not 1 <= s.connection_check_minutes <= 1440:
+            s.connection_check_minutes = cls.connection_check_minutes
         return s
 
     def save(self) -> None:

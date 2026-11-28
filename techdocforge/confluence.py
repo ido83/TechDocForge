@@ -74,24 +74,17 @@ class _PageText(HTMLParser):
             self.handle_data(data.removeprefix("CDATA["))
 
 
-def fetch_context(
-    endpoint: str, email: str, space: str, token: str, topic: str, budget: int,
-    cancel: threading.Event, *, verify: ssl.SSLContext | bool = True,
+def _search_pages(
+    endpoint: str, email: str, token: str, params: dict[str, str | int],
+    cancel: threading.Event, *, verify: ssl.SSLContext | bool,
     transport: httpx.BaseTransport | None = None,
-) -> str:
-    endpoint, email, space = validate_connection(endpoint, email, space)
-    terms = search_terms(topic)
+) -> list:
     if not re.fullmatch(r"[!-~]{1,4096}", token):
         raise ValueError("Enter a valid Confluence API token.")
     if verify is False:
         raise ValueError("Confluence requires verified TLS.")
-    if cancel.is_set() or budget <= 0:
-        return ""
-
-    # The validated space and tokenized topic cannot add CQL operators.
-    keywords = " ".join(terms)
-    query = f'space = "{space}" AND type = page AND text ~ "{keywords}"'
-    params = {"cql": query, "expand": "body.storage,space", "limit": _MAX_PAGES}
+    if cancel.is_set():
+        return []
     deadline = time.monotonic() + 20
     payload = bytearray()
     try:
@@ -109,7 +102,7 @@ def fetch_context(
                     raise ConfluenceError("Confluence returned an unsupported response encoding.")
                 for chunk in response.iter_bytes(chunk_size=8192):
                     if cancel.is_set():
-                        return ""
+                        return []
                     if time.monotonic() > deadline:
                         raise ConfluenceError("Confluence search timed out.")
                     if len(payload) + len(chunk) > _MAX_RESPONSE_BYTES:
@@ -122,6 +115,34 @@ def fetch_context(
         raise ConfluenceError("Could not read Confluence. Check connectivity and TLS settings.") from None
     except (ValueError, KeyError, TypeError, RecursionError):
         raise ConfluenceError("Confluence returned an unexpected search response.") from None
+    return results
+
+
+def check_connection(
+    endpoint: str, email: str, space: str, token: str, cancel: threading.Event,
+    *, verify: ssl.SSLContext | bool = True, transport: httpx.BaseTransport | None = None,
+) -> None:
+    """Probe the configured space search without expanding page bodies."""
+    endpoint, email, space = validate_connection(endpoint, email, space)
+    params = {"cql": f'space = "{space}" AND type = page', "limit": 1}
+    _search_pages(endpoint, email, token, params, cancel, verify=verify, transport=transport)
+
+
+def fetch_context(
+    endpoint: str, email: str, space: str, token: str, topic: str, budget: int,
+    cancel: threading.Event, *, verify: ssl.SSLContext | bool = True,
+    transport: httpx.BaseTransport | None = None,
+) -> str:
+    endpoint, email, space = validate_connection(endpoint, email, space)
+    terms = search_terms(topic)
+    if cancel.is_set() or budget <= 0:
+        return ""
+
+    # The validated space and tokenized topic cannot add CQL operators.
+    keywords = " ".join(terms)
+    query = f'space = "{space}" AND type = page AND text ~ "{keywords}"'
+    params = {"cql": query, "expand": "body.storage,space", "limit": _MAX_PAGES}
+    results = _search_pages(endpoint, email, token, params, cancel, verify=verify, transport=transport)
 
     blocks = []
     remaining = min(budget, MAX_CONTEXT_CHARS)

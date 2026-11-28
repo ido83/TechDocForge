@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import re
 import sys
 import tempfile
 import threading
 from pathlib import Path
+from typing import Callable
 
 from PySide6.QtCore import QObject, Qt, QTimer, QUrl, Signal, Slot
 from PySide6.QtGui import QAction, QDesktopServices, QIcon, QImage, QKeySequence, QTextCharFormat, QTextCursor, QTextDocument
@@ -19,7 +21,7 @@ from PySide6.QtWidgets import (
 
 from . import APP_NAME, __version__
 from .config import DEFAULT_GATEWAY_URL, DEFAULT_GUIDELINES, DEFAULT_OLLAMA_URL, Settings, is_loopback_host, log_dir, validate_base_url
-from .confluence import ConfluenceError, fetch_context, search_terms, validate_connection
+from .confluence import ConfluenceError, check_connection, fetch_context, search_terms, validate_connection
 from .docio import SUPPORTED_INPUT, DocumentError, markdown_to_docx, read_document
 from .fsutil import atomic_write_bytes, atomic_write_text
 from .llm import LLMConfig, LLMError, build_ssl, list_models, stream_chat
@@ -145,6 +147,59 @@ class _Signals(QObject):
     result = Signal(object)
     failed = Signal(str)
     completed = Signal()
+    llm_status = Signal(str)
+    confluence_status = Signal(str)
+
+
+class ConnectionStatus(QLabel):
+    _states = {
+        "disabled": ("#64748b", "Disabled"),
+        "unchecked": ("#d97706", "Not checked"),
+        "checking": ("#d97706", "Checking connection"),
+        "connected": ("#16a34a", "Connected"),
+        "failed": ("#dc2626", "Request failed"),
+    }
+
+    def __init__(self, name: str, state: str = "unchecked") -> None:
+        super().__init__()
+        self.name = name
+        self.owner: _Signals | None = None
+        self.setFixedSize(10, 10)
+        self.reset(state)
+
+    def _display(self, state: str) -> None:
+        color, label = self._states[state]
+        self.state = state
+        self.setStyleSheet(f"background-color: {color}; border-radius: 5px;")
+        self.setToolTip(f"{self.name}: {label}")
+        self.setAccessibleName(self.toolTip())
+
+    def reset(self, state: str = "unchecked") -> None:
+        self.owner = None
+        self._display(state)
+
+    def begin(self, owner: _Signals) -> None:
+        self.owner = owner
+        self._display("checking")
+
+    @Slot(str)
+    def update_status(self, state: str) -> None:
+        if self.owner is not None and self.sender() is self.owner:
+            self._display(state)
+
+    @Slot()
+    def probe_succeeded(self) -> None:
+        if self.owner is not None and self.sender() is self.owner:
+            self.reset("connected")
+
+    @Slot(str)
+    def probe_failed(self, _message: str) -> None:
+        if self.owner is not None and self.sender() is self.owner:
+            self.reset("failed")
+
+    def finish(self, owner: _Signals) -> None:
+        if self.owner is owner:
+            self.reset("unchecked" if self.state == "checking" else self.state)
 
 
 class BackgroundTask:
@@ -191,6 +246,10 @@ class SettingsDialog(QDialog):
         self.insecure = QCheckBox("Allow plain HTTP to non-localhost endpoints (NOT recommended)")
         self.insecure.setChecked(s.allow_insecure_remote_http)
         self.timeout = QSpinBox(); self.timeout.setRange(10, 7200); self.timeout.setValue(s.timeout_s); self.timeout.setSuffix(" s")
+        self.connection_interval = QSpinBox()
+        self.connection_interval.setRange(1, 1440)
+        self.connection_interval.setValue(s.connection_check_minutes)
+        self.connection_interval.setSuffix(" min")
         self.max_in = QSpinBox(); self.max_in.setRange(1000, 5_000_000); self.max_in.setSingleStep(10000); self.max_in.setValue(s.max_input_chars)
         self.num_ctx = QSpinBox(); self.num_ctx.setRange(2048, 1_048_576); self.num_ctx.setSingleStep(2048); self.num_ctx.setValue(s.ollama_num_ctx)
         self.header_text = QLineEdit(s.header_text)
@@ -213,6 +272,7 @@ class SettingsDialog(QDialog):
         f.addRow(self.proxy)
         f.addRow(self.insecure)
         f.addRow("Request timeout:", self.timeout)
+        f.addRow("Connection check interval:", self.connection_interval)
         f.addRow("Max input characters:", self.max_in)
         f.addRow("Ollama context (num_ctx):", self.num_ctx)
         f.addRow("Document header:", self.header_text)
@@ -251,6 +311,7 @@ class SettingsDialog(QDialog):
         s.ca_bundle, s.use_system_proxy = self.ca.text().strip(), self.proxy.isChecked()
         s.allow_insecure_remote_http = self.insecure.isChecked()
         s.timeout_s, s.max_input_chars, s.ollama_num_ctx = self.timeout.value(), self.max_in.value(), self.num_ctx.value()
+        s.connection_check_minutes = self.connection_interval.value()
         s.header_text = self.header_text.text().strip()
         s.footer_text = self.footer_text.text().strip()
         s.logo_path = self.logo.text().strip()
@@ -258,6 +319,8 @@ class SettingsDialog(QDialog):
 
 
 class ConfluenceSettingsDialog(QDialog):
+    token_forgotten = Signal()
+
     def __init__(self, settings: Settings, parent=None) -> None:
         super().__init__(parent)
         self.setWindowTitle("Confluence settings")
@@ -292,6 +355,7 @@ class ConfluenceSettingsDialog(QDialog):
     def _forget_token(self) -> None:
         settings = self.settings
         if delete_confluence_token(settings.confluence_endpoint, settings.confluence_email):
+            self.token_forgotten.emit()
             self.token.clear()
             self.forget.setEnabled(False)
             QMessageBox.information(self, "Confluence", "Saved Confluence token removed.")
@@ -339,6 +403,9 @@ class MainWindow(QMainWindow):
         self._build_menu()
         self._build_ui()
         self._load_into_ui()
+        self._connection_timer = QTimer(self)
+        self._connection_timer.timeout.connect(self._check_connections)
+        self._connection_timer.start(self.s.connection_check_minutes * 60_000)
 
     # ------------------------------------------------------------------ UI construction
     def _build_menu(self) -> None:
@@ -373,6 +440,11 @@ class MainWindow(QMainWindow):
         self.provider.addItem("OpenAI-compatible gateway", "openai_compat")
         self.provider.currentIndexChanged.connect(self._provider_changed)
         self.base_url = QLineEdit()
+        self.llm_status = ConnectionStatus("LLM connection")
+        endpoint_row = QHBoxLayout()
+        endpoint_row.addWidget(self.base_url, 1)
+        endpoint_row.addWidget(self.llm_status)
+        self.base_url.textChanged.connect(lambda: self.llm_status.reset())
         self.model = QComboBox(); self.model.setEditable(True); self.model.setMinimumWidth(220)
         refresh = QPushButton("Refresh"); refresh.clicked.connect(self._refresh_models)
         self.model_progress = QProgressBar()
@@ -391,13 +463,14 @@ class MainWindow(QMainWindow):
         mrow.addWidget(self.model_progress)
         mrow.addWidget(refresh)
         self.api_key = QLineEdit(); self.api_key.setEchoMode(QLineEdit.Password)
+        self.api_key.textChanged.connect(lambda: self.llm_status.reset())
         self.api_key.setPlaceholderText("Not needed for local Ollama")
         save_key = QPushButton("Save"); save_key.setToolTip("Store in the OS keychain"); save_key.clicked.connect(self._save_key)
         forget_key = QPushButton("Forget"); forget_key.clicked.connect(self._forget_key)
         krow = QHBoxLayout(); krow.addWidget(self.api_key, 1); krow.addWidget(save_key); krow.addWidget(forget_key)
         self.temperature = QDoubleSpinBox(); self.temperature.setRange(0.0, 2.0); self.temperature.setSingleStep(0.1)
         cf.addRow("Provider:", self.provider)
-        cf.addRow("Endpoint URL:", self.base_url)
+        cf.addRow("Endpoint URL:", endpoint_row)
         cf.addRow("Model:", mrow)
         cf.addRow("API key:", krow)
         cf.addRow("Temperature:", self.temperature)
@@ -409,10 +482,13 @@ class MainWindow(QMainWindow):
         df.addRow("Source doc:", self._file_row(self.source, "Select source document"))
         df.addRow("Template:", self._file_row(self.template, "Select template"))
         self.use_confluence = QCheckBox("Include Confluence context")
+        self.confluence_status = ConnectionStatus("Confluence", "disabled")
+        self.use_confluence.toggled.connect(self._reset_confluence_status)
         configure_confluence = QPushButton("Confluence settings")
         configure_confluence.clicked.connect(self._open_confluence_settings)
         confluence_row = QHBoxLayout()
         confluence_row.addWidget(self.use_confluence)
+        confluence_row.addWidget(self.confluence_status)
         confluence_row.addWidget(configure_confluence)
         df.addRow(confluence_row)
         self.confluence_topic = QLineEdit()
@@ -505,6 +581,8 @@ class MainWindow(QMainWindow):
         self.provider.blockSignals(True)
         self.provider.setCurrentIndex(max(0, self.provider.findData(s.provider)))
         self.provider.blockSignals(False)
+        self.llm_status.name = self.provider.currentText()
+        self.llm_status.reset()
         self.base_url.setText(s.base_url)
         if s.model:
             self.model.addItem(s.model)
@@ -529,6 +607,8 @@ class MainWindow(QMainWindow):
             log.warning("Could not save settings: %s", e)
 
     def _provider_changed(self) -> None:
+        self.llm_status.name = self.provider.currentText()
+        self.llm_status.reset()
         cur = self.base_url.text().strip().rstrip("/")
         if self.provider.currentData() == "ollama" and cur in ("", DEFAULT_GATEWAY_URL):
             self.base_url.setText(DEFAULT_OLLAMA_URL)
@@ -542,9 +622,9 @@ class MainWindow(QMainWindow):
     def _endpoint(self) -> str:
         return validate_base_url(self.base_url.text(), self.s.allow_insecure_remote_http)
 
-    def _build_cfg(self) -> LLMConfig:
+    def _build_cfg(self, *, api_key: str | None = None) -> LLMConfig:
         url = self._endpoint()
-        key = self.api_key.text().strip() or get_api_key(url)
+        key = api_key if api_key is not None else self.api_key.text().strip() or get_api_key(url)
         host = QUrl(url).host()
         if key and url.startswith("http://") and not is_loopback_host(host):
             raise ValueError("Refusing to send an API key over unencrypted HTTP. Use HTTPS.")
@@ -585,11 +665,21 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------ actions
     def _open_settings(self) -> None:
         if SettingsDialog(self.s, self).exec():
+            self.llm_status.reset()
+            self._reset_confluence_status()
+            self._connection_timer.start(self.s.connection_check_minutes * 60_000)
             self._store_from_ui()
 
+    @Slot()
+    def _reset_confluence_status(self) -> None:
+        self.confluence_status.reset("unchecked" if self.use_confluence.isChecked() else "disabled")
+
     def _open_confluence_settings(self) -> None:
-        if ConfluenceSettingsDialog(self.s, self).exec():
+        dialog = ConfluenceSettingsDialog(self.s, self)
+        dialog.token_forgotten.connect(self._reset_confluence_status)
+        if dialog.exec():
             self._store_from_ui()
+            self._check_confluence_connection()
 
     def _open_logs(self) -> None:
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(log_dir())))
@@ -601,13 +691,17 @@ class MainWindow(QMainWindow):
             return
         try:
             url = self._endpoint()
+            if url == DEFAULT_GATEWAY_URL:
+                raise ValueError("Enter your gateway URL before saving its API key.")
         except ValueError as e:
+            self.llm_status.reset("failed")
             self._error(str(e)); return
         persisted = set_api_key(url, key)
         self.api_key.clear()
         self.api_key.setPlaceholderText("•••••• stored" + (" in OS keychain" if persisted else " for this session"))
         self.statusBar().showMessage("API key saved to OS keychain." if persisted
                                      else "No keychain available: key kept for this session only.", 6000)
+        self._check_llm_connection(api_key=key)
 
     def _forget_key(self) -> None:
         try:
@@ -615,22 +709,84 @@ class MainWindow(QMainWindow):
         except ValueError as e:
             self._error(str(e)); return
         self.api_key.clear()
+        self.llm_status.reset()
         self.api_key.setPlaceholderText("Not needed for local Ollama")
         self.statusBar().showMessage("API key removed.", 4000)
+
+    def _run_connection_check(self, status: ConnectionStatus, check: Callable[[threading.Event], object]) -> None:
+        task = BackgroundTask()
+        status.begin(task.signals)
+        task.signals.completed.connect(status.probe_succeeded)
+        task.signals.failed.connect(status.probe_failed)
+
+        def work() -> None:
+            try:
+                check(task.cancel_event)
+            except (ValueError, OSError) as e:
+                task.signals.failed.emit(str(e))
+                return
+            if not task.cancel_event.is_set():
+                task.signals.completed.emit()
+
+        self._run(task, work)
+
+    @Slot()
+    def _check_connections(self) -> None:
+        if self._stream is not None:
+            return
+        if (
+            self.llm_status.owner is None and not self.api_key.text().strip()
+            and self.base_url.text().strip().rstrip("/") not in ("", DEFAULT_GATEWAY_URL)
+        ):
+            self._check_llm_connection()
+
+        if self.use_confluence.isChecked() and self.confluence_status.owner is None:
+            self._check_confluence_connection()
+
+    def _check_llm_connection(self, *, api_key: str | None = None) -> None:
+        try:
+            cfg = self._build_cfg(api_key=api_key)
+        except (ValueError, OSError):
+            self.llm_status.reset("failed")
+            return
+        cfg.timeout_s = 5
+        self._run_connection_check(self.llm_status, lambda _cancel: list_models(cfg))
+
+    def _check_confluence_connection(self) -> None:
+        try:
+            endpoint, email, space = validate_connection(
+                self.s.confluence_endpoint, self.s.confluence_email, self.s.confluence_space
+            )
+            token = get_confluence_token(endpoint, email)
+            if not token:
+                self.confluence_status.reset()
+                return
+            verify = build_ssl(True, self.s.use_os_trust_store, self.s.ca_bundle)
+        except (ValueError, OSError):
+            self.confluence_status.reset("failed")
+            return
+        self._run_connection_check(
+            self.confluence_status, lambda cancel: check_connection(endpoint, email, space, token, cancel, verify=verify)
+        )
 
     def _refresh_models(self) -> None:
         try:
             cfg = self._build_cfg()
         except (ValueError, OSError) as e:
+            self.llm_status.reset("failed")
             self._error(str(e)); return
         task = BackgroundTask()
+        self.llm_status.begin(task.signals)
         task.signals.result.connect(self._models_loaded)
-        task.signals.failed.connect(self._error)
+        task.signals.failed.connect(self._model_refresh_failed)
         self.statusBar().showMessage("Loading models…")
         self._run(task, lambda: (task.signals.result.emit(list_models(cfg)), task.signals.completed.emit()))
 
     @Slot(object)
     def _models_loaded(self, names: list[str]) -> None:
+        if self.sender() is not self.llm_status.owner:
+            return
+        self.llm_status.reset("connected")
         cur = self.model.currentText()
         self.model.clear()
         self.model.addItems(names)
@@ -638,10 +794,20 @@ class MainWindow(QMainWindow):
             self.model.setCurrentText(cur)
         self.statusBar().showMessage(f"{len(names)} model(s) available.", 5000)
 
+    @Slot(str)
+    def _model_refresh_failed(self, message: str) -> None:
+        if self.sender() is self.llm_status.owner:
+            self.llm_status.reset("failed")
+            self._error(message)
+
     def _generate(self) -> None:
         self._store_from_ui()
         try:
             cfg = self._build_cfg()
+        except (ValueError, OSError) as e:
+            self.llm_status.reset("failed")
+            self._error(str(e)); return
+        try:
             if not cfg.model:
                 raise ValueError("Select or type a model name.")
             if not self.source.text().strip() or not self.template.text().strip():
@@ -686,6 +852,11 @@ class MainWindow(QMainWindow):
         task.signals.chunk.connect(self._on_chunk)
         task.signals.completed.connect(self._on_done)
         task.signals.failed.connect(self._on_fail)
+        task.signals.llm_status.connect(self.llm_status.update_status)
+        task.signals.confluence_status.connect(self.confluence_status.update_status)
+        self.llm_status.begin(task.signals)
+        if confluence_request is not None:
+            self.confluence_status.begin(task.signals)
         limit = self.s.max_output_chars
 
         def work():
@@ -693,18 +864,31 @@ class MainWindow(QMainWindow):
             if confluence_request is not None:
                 try:
                     context = fetch_context(*confluence_request, task.cancel_event, verify=verify)
-                except ValueError as e:
+                except (ConfluenceError, ValueError) as e:
+                    task.signals.confluence_status.emit("failed")
                     raise ConfluenceError(str(e)) from None
                 if task.cancel_event.is_set():
                     task.signals.completed.emit()
                     return
+                task.signals.confluence_status.emit("connected")
             messages = build_messages(src, tpl, guidelines, confluence=context)
             produced = 0
-            for piece in stream_chat(cfg, messages, task.cancel_event):
-                produced += len(piece)
-                if produced > limit:
-                    raise LLMError("Model output exceeded the maximum length; stopped.")
-                task.signals.chunk.emit(piece)
+            with contextlib.closing(stream_chat(cfg, messages, task.cancel_event)) as stream:
+                try:
+                    for piece in stream:
+                        if not produced:
+                            task.signals.llm_status.emit("connected")
+                        produced += len(piece)
+                        if produced > limit:
+                            break
+                        task.signals.chunk.emit(piece)
+                except LLMError:
+                    task.signals.llm_status.emit("failed")
+                    raise
+            if produced > limit:
+                raise LLMError("Model output exceeded the maximum length; stopped.")
+            if not produced and not task.cancel_event.is_set():
+                task.signals.llm_status.emit("connected")
             task.signals.completed.emit()
 
         self.output.clear()
@@ -718,6 +902,11 @@ class MainWindow(QMainWindow):
     def _is_current(self) -> bool:
         return self._stream is not None and self.sender() is self._stream.signals
 
+    def _finish_connection_status(self) -> None:
+        if self._stream is not None:
+            self.llm_status.finish(self._stream.signals)
+            self.confluence_status.finish(self._stream.signals)
+
     @Slot(str)
     def _on_chunk(self, piece: str) -> None:
         if not self._is_current():
@@ -729,6 +918,7 @@ class MainWindow(QMainWindow):
     def _on_done(self) -> None:
         if not self._is_current():
             return
+        self._finish_connection_status()
         self._stream = None
         text = clean_output(self.output.toPlainText())
         self.output.setPlainText(text)
@@ -742,6 +932,7 @@ class MainWindow(QMainWindow):
     def _on_fail(self, msg: str) -> None:
         if not self._is_current():
             return
+        self._finish_connection_status()
         self._stream = None
         self._set_busy(False)
         self.statusBar().clearMessage()
@@ -750,6 +941,7 @@ class MainWindow(QMainWindow):
     def _cancel(self) -> None:
         if self._stream:
             self._stream.cancel_event.set()
+            self._finish_connection_status()
             self._stream = None
         self._set_busy(False)
         self.statusBar().showMessage("Cancelled.", 4000)
@@ -758,6 +950,11 @@ class MainWindow(QMainWindow):
     def _on_generation_timeout(self) -> None:
         if self._stream is None:
             return
+        active_status = self.llm_status
+        if self.confluence_status.owner is self._stream.signals and self.confluence_status.state == "checking":
+            active_status = self.confluence_status
+        if active_status.owner is self._stream.signals:
+            active_status.reset("failed")
         self._cancel()
         self.statusBar().showMessage("Generation timed out. Review any partial output or adjust the request timeout.")
 
@@ -815,7 +1012,10 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(f"Saved {p}", 8000)
 
     def closeEvent(self, event) -> None:  # noqa: N802
-        if self._stream:
+        self._connection_timer.stop()
+        for task in self._tasks:
+            task.cancel_event.set()
+        if self._stream is not None:
             self._stream.cancel_event.set()
         self._store_from_ui()
         super().closeEvent(event)
